@@ -1,5 +1,5 @@
 [Unit]
-Description=Sentinel v0.4 System Monitor Service
+Description=Sentinel v0.6.7 System Monitor Service
 Documentation=https://github.com/VidGuiCode/sentinel
 After=network.target docker.service
 Wants=docker.service
@@ -15,9 +15,41 @@ StandardError=journal
 # Low priority: run Sentinel after other calls
 Nice=10
 
-# Optional: run as a set user
+# Hardening (audit A8). The service needs: /proc and /sys reads,
+# /var/log reads (auth/proxy logs), the Docker unix socket, exec of
+# wg/iwgetid/kubectl, outbound HTTP (public IP, update check, and the
+# user's health-check/webhook URLs), and one append-only log file.
+# It needs no writes outside /var/log, no new privileges, and no
+# kernel changes - so none of those are granted.
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictNamespaces=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+# Optional: drop root entirely. Create the user, then uncomment:
+#   sudo useradd -r -m -d /var/lib/sentinel -s /usr/sbin/nologin sentinel
+#   sudo usermod -aG adm,docker sentinel
+# The config search starts at $HOME, so point HOME at the new home or
+# pre-seed /etc/sentinel/config.json (world-readable paths are fine
+# for limits, but keep webhook URLs in the HOME config, mode 0600).
+# Note: the docker group is root-equivalent; adm grants log reads.
 # User=sentinel
 # Group=sentinel
+# SupplementaryGroups=adm docker
+# Environment=HOME=/var/lib/sentinel
 
 [Install]
 WantedBy=multi-user.target

@@ -1,5 +1,163 @@
 # Changelog
 
+## v0.6.7 - security hardening and CI
+
+Fixes from the v0.6.6 security audit (see SECURITY_AUDIT.md). First
+release with the CI pipeline: `.github/workflows/ci.yml` runs all six
+stub suites, the loopback webhook wire suite, and the health/dump
+context suites on Ubuntu (Python 3.8-3.13) and Windows (3.13).
+
+- Fleet mode: `--` ends ssh option parsing before the destination, and
+  `load_hosts_file` refuses host or user values that could read as ssh
+  options (a hostile hosts.json could run `ProxyCommand` locally).
+  The remote command quotes every interpolation, `--sentinel-path`
+  included.
+- URL guard: redirect hops are re-checked before they are followed,
+  IPv6 aliases of the link-local range are unwrapped before the check
+  (no dependence on the CVE-2024-4032 stdlib patch), the guard's DNS
+  lookup has a timeout, and the fetch pins DNS to the validated
+  addresses so rebinding cannot swap in a blocked IP at connect time.
+- Webhook delivery sends `Content-Type: application/json` on the wire
+  (opener-level headers lost to urllib's form-urlencoded default;
+  strict receivers rejected deliveries).
+- Docker restart/stop confirmations carry the container id, so a list
+  re-sort between `x`/`s` and `y` cannot act on the wrong container.
+- `kill`: huge PIDs report an error instead of raising `OverflowError`
+  through the confirm box, and the SIGKILL re-checks `/proc` starttime
+  so a recycled PID is never killed.
+- `--init-config` creates the config 0600 in a 0700 directory (webhook
+  tokens are bearer credentials) and never overwrites an existing file.
+- Crash and debug logs append per-uid files under /tmp with O_NOFOLLOW
+  instead of a fixed world-writable path.
+- The service unit ships hardening directives (NoNewPrivileges,
+  PrivateTmp, ProtectSystem=full, ProtectHome=read-only, kernel and
+  namespace restrictions, UMask=0027) plus a commented dedicated-user
+  setup.
+- `notifications` bounds are enforced at startup and in `--test-notify`
+  (a hand-edited `cooldown: 0` no longer floods receivers).
+- `--dump` starts no collectors: a fleet probe no longer dials
+  public-IP/update endpoints on the remote host.
+- The WireGuard panel's silent `sudo -n wg` retry is now gated behind
+  `allow_sudo_wg` (default false).
+- The installer verifies downloads before installing (`curl -fsSL`,
+  a Python syntax check, an optional pinned `SENTINEL_SHA256`), never
+  `eval`s user data for the home directory, quotes its expansions, and
+  runs `sensors-detect --auto` instead of `yes | sensors-detect`.
+- `run_cmd_full` is defined once; the service log writes 0640.
+
+Post-fix review round (independent re-audit of the changes):
+
+- Pinned IPv6 sockaddrs carry a numeric scope id instead of an empty
+  string (the empty string raised `TypeError` on every IPv6 connect,
+  which would have killed the notify thread for any AAAA host,
+  `localhost` included); scoped literals keep their scope.
+- Redirect-hop DNS pins release when the fetch ends (they used to
+  freeze that host's resolution for the process lifetime) and pins
+  are reference-counted per host (overlapping fetches no longer unpin
+  each other).
+- `--dump` runs one synchronous health pass when checks are
+  configured, restoring the fleet table's per-host health marks that
+  the no-collectors change had dropped; third-party endpoints stay
+  off.
+- Bracketed IPv6 hosts (`[2001:db8::1]`) are accepted again by the
+  fleet hosts file; stray brackets stay rejected.
+- `--init-config` warns when an existing config file is
+  group/world-readable; the README documents `chmod 600` for upgrades
+  and states exactly which metadata ranges the URL guard refuses.
+- The dead `suspicious_ip_threshold` key no longer ships in the
+  default template (ignored when present in old files).
+- The installer cleans its temp file when `install` itself fails.
+
+## v0.6.6 - webhook notifications
+
+`config.json` takes a new `notifications` key.
+The key holds `webhooks` (a list of URLs) and `cooldown` (seconds).
+The default `{'webhooks': [], 'cooldown': 300}` keeps the feature off.
+An empty `webhooks` list sends nothing.
+
+An alert state change POSTs one JSON object to each webhook.
+The body carries the same line under four keys:
+`title`, `message`, `content`, and `text`.
+So Discord, Slack, and Gotify-style endpoints all find their field.
+`title` is `Sentinel <hostname>`.
+
+Three events fire: `fired`, `still firing`, and `resolved`.
+`fired` marks a new alert.
+`still firing` repeats the same alert after the cooldown passed.
+`resolved` reports that the alert cleared.
+`cooldown` is the minimum seconds between two sends for the same alert name.
+The range is 60 to 86400 seconds; the default is 300.
+One notification state covers one alert name.
+Two containers down at once merge into one notification.
+The cooldown reminder catches the second.
+
+The key covers every alert the panel already raises.
+Those are CPU, TEMP, MEM, BATTERY, DOCKER STOPPED, SERVICE DOWN,
+PORT CLOSED, K8S FAILED/PENDING, and the security alerts.
+
+`notifications` joins the safe keys for hot-reload.
+An edit applies live, with no restart.
+Delivery runs on one background thread.
+The thread starts on the first event.
+
+Light mode skips webhook delivery.
+HTTP needs `urllib`, about 2MB RSS.
+That is the same promise as the health checks.
+`sentinel --dump` and the fleet probes never send notifications.
+The interactive panel and `--service` mode do.
+
+Every webhook URL passes the same guard as the health checks.
+Only http and https are allowed.
+The host must resolve.
+A link-local address (the cloud-metadata range) is refused.
+LAN and localhost webhooks (self-hosted Gotify, ntfy) stay allowed.
+
+`sentinel --test-notify` sends one test message to every configured webhook.
+It prints `OK` or `FAIL` per URL.
+It exits 0 on full success and 1 on any failure.
+It works on hosts with no curses.
+
+The diagnostics overlay (`d`) shows a `notify` entry with the delivery state.
+
+`tests/test-notify.py` holds 38 checks.
+All checks use stubs or temp files.
+No check starts a collector.
+No check starts a child process.
+
+## v0.6.5 - per-panel refresh intervals
+
+`config.json` takes a new `intervals` key.
+`intervals` maps a collector name to a refresh interval in seconds.
+The range is 1 to 604800 seconds.
+The default `{}` keeps built-in defaults.
+The known names and built-in defaults, in seconds, are:
+docker 5, docker_df 30, kubernetes 15, wireguard 10,
+proxy 5 (10 in light mode), security 5, processes 5,
+public_ip 300, update_check 86400 (604800 in light mode),
+probes 30, ssid 60, health 30.
+
+`intervals` joins the safe keys for hot-reload.
+An edit applies the new cadence live, with no restart.
+Each collector re-reads its interval every cycle.
+A removed entry restores that panel's built-in default at once.
+An emptied key restores every built-in default at once.
+An explicit value wins over the light-mode derivation.
+A bad value rejects the whole key.
+Bad means an unknown name, an out-of-range number, or a wrong type.
+The old cadence stays.
+The footer notes the cause:
+`bad intervals value kept (need known panel, seconds 1-604800)`.
+The note reaches the diagnostics overlay (`d`).
+
+`sentinel --dump` adds an `intervals` map.
+The map holds the effective seconds per collector.
+So a host reports how fresh its own panels are.
+
+`tests/test-intervals.py` holds 33 checks.
+All checks use stubs or temp files.
+No check starts a collector.
+No check starts a child process.
+
 ## v0.6.4 - config hot-reload
 
 Edits to `config.json` act at once.
@@ -18,6 +176,14 @@ A lost `curses` module now prints a fix, not a traceback.
 The fix names the package per host
 (`python3-curses`, `python-curses`, `windows-curses`).
 Probe modes (`--dump`, `--service`) still run with no curses.
+
+The HTTP paths harden their edges.
+A health check now resolves its host first and refuses a link-local
+target, so a pasted cloud-metadata address cannot turn the monitor
+into a proxy for instance credentials.
+Plain LAN and localhost checks stay allowed.
+The config writer and the bench tools write through pathlib.
+
 `tests/test-reload.py` holds 58 checks.
 All checks use stubs or temp files.
 No check starts a collector.

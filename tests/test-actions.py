@@ -162,12 +162,29 @@ check('confirm esc cancels', m4._action_mode is None and m4._confirm is None)
 # confirm y calls the act once (stub the act, record calls)
 m5 = blank()
 calls = []
-m5.docker_restart_target = lambda dry_run=False: (calls.append('restart'), 'Restarted container web')[1]
+m5.docker_restart_target = lambda cid=None, dry_run=False: (calls.append(('restart', cid)), 'Restarted container web')[1]
 m5._confirm_open('restart', 'web')
 m5._confirm_handle_key(ord('y'))
-check('confirm y runs act', calls == ['restart'])
+check('confirm y runs act', calls == [('restart', None)])
 check('confirm y closes', m5._action_mode is None)
 check('confirm y shows result', m5._action_msg == 'Restarted container web')
+
+# audit A3: the confirm box carries the container id, and y resolves
+# the exact container even when the cached list re-sorted in between
+m5b = blank()
+m5b.cache = {'docker': {'containers': [
+    {'id': 'new1', 'name': 'drifter', 'status': 'running', 'cpu': 90},
+    {'id': 'abc', 'name': 'web', 'status': 'running', 'cpu': 10}]}}
+m5b._docker_cursor = 1
+m5b._handle_key(None, ord('x'))
+check('confirm stores the container id',
+      m5b._confirm.get('cid') == 'abc' and m5b._confirm.get('label') == 'web')
+m5b._docker_cursor = 0          # the list re-sorted while the box was open
+ran = []
+m5b.docker_restart_target = lambda cid=None, dry_run=False: (
+    ran.append(cid), 'Restarted container web')[1]
+m5b._confirm_handle_key(ord('y'))
+check('confirm y passes the stored id', ran == ['abc'])
 
 # apply confirm from check result: needs count
 m6 = blank()

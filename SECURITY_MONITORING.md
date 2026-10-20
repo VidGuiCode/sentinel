@@ -28,31 +28,30 @@ Sentinel reads the Linux logs for authentication and system events. Sentinel sho
 
 **Minimum 3 Fields Per Event:**
 
-Each event gives these fields:
+Each match extracts the fields the counting needs:
 
-1. The timestamp uses `(\w+\s+\d+\s+\d+:\d+:\d+)` and gives the date and time of the event.
-2. The host uses `(\S+)` and gives the name of the host.
-3. The process name uses `(\w+)` and gives the name of the process.
-4. The process ID uses `\[(\d+)\]` and gives the ID of the process.
-5. The user name uses `(\S+)` and identifies the user name.
-6. The IP address uses `from (\S+)` and gives the source IP address.
-7. The message gives the full description of the event.
+1. The user name (`(\S+)`) identifies the login target.
+2. The IP address (`([\d.]+)`) identifies the source.
 
-**Patterns That Sentinel Uses:**
+**Patterns That Sentinel Uses (the four compiled patterns):**
 
 ```python
-# Failed password attempts
-r'^(\w+\s+\d+\s+\d+:\d+:\d+)\s+(\S+)\s+(\w+)\[(\d+)\]:\s+Failed password for (?:invalid user )?(\S+) from (\S+)'
+# Failed password attempts (also covers "invalid user" prefixes)
+r'Failed password for (?:invalid user )?(\S+) from ([\d.]+)'
+
+# Invalid user attempts
+r'Invalid user (\S+) from ([\d.]+)'
+
+# Connection closed after an invalid user
+r'Connection closed by invalid user'
 
 # Successful authentication
-r'^(\w+\s+\d+\s+\d+:\d+:\d+)\s+(\S+)\s+(\w+)\[(\d+)\]:\s+Accepted (?:password|publickey) for (\S+) from (\S+)'
-
-# Permission denied
-r'(permission denied|authentication failure|invalid user|illegal user)'
-
-# Sudo commands
-r'^(\w+\s+\d+\s+\d+:\d+:\d+)\s+(\S+)\s+sudo:\s+(\S+)\s+:.*COMMAND=(.+)'
+r'Accepted (?:password|publickey) for (\S+) from ([\d.]+)'
 ```
+
+Timestamps are not captured per line: events are stamped with the read
+time and aged out of the configured windows (see 3.2). Sudo commands
+and permission-denied lines are not parsed.
 
 ### 3. Monitor and Analysis ✓
 
@@ -62,18 +61,17 @@ r'^(\w+\s+\d+\s+\d+:\d+:\d+)\s+(\S+)\s+sudo:\s+(\S+)\s+:.*COMMAND=(.+)'
 
 Sentinel counts failed logins for each IP address. Sentinel sorts the IP addresses by count with the highest count first. The panel shows the list with colors.
 
-**Statistic 2: Failed Login Ratio Per User Name**
+**Statistic 2: Overall Failed Login Ratio**
 
-Sentinel divides failed logins by total logins for each user name. The formula is `failed_logins / (failed_logins + successful_logins)`. Sentinel records login patterns for each user name. Sentinel finds user names under attack.
+Sentinel divides total failed logins by total logins for the current pass. The formula is `failed_logins / (failed_logins + successful_logins)`. The ratio is one global number, not per user name. Sentinel records login patterns per user name in `top_users`.
 
 **Statistic 3: Common Error Types**
 
-Sentinel counts each error type. Sentinel stores the count for each error type.
+Sentinel counts each parse category. Sentinel stores the count for each error type.
 
-- "permission denied"
-- "authentication failure"
-- "invalid user"
-- "illegal user"
+- "Invalid user attempt"
+- "Failed password"
+- "Connection closed (invalid user)"
 
 **Statistic 4: Failed Logins by User Name - Top 10**
 
@@ -123,11 +121,16 @@ for ip, timestamps in self._ip_failure_tracker.items():
 
 #### Alert 2: High Error Rate
 
-The condition is ≥10 failed logins in 1 minute. The type is warning with yellow color. The message is `"{count} failed logins in 1 min"`. The purpose is to find login storms or faults in the configuration file.
+The condition is ≥10 failed login events in the configured window
+(default 60 s). The type is warning with yellow color. The message
+text hardcodes "in 1 min" even when the window is changed in the
+config. The purpose is to find login storms or faults in the
+configuration file.
 
-#### Alert 3: Suspicious IP Address
-
-The condition is one IP address with many failed logins. The type is warning with yellow color. The purpose is to record attackers that persist.
+Two alert rules exist in the code (brute force and high error rate).
+A third "Suspicious IP" alert described in earlier versions of this
+document was never implemented; the `suspicious_ip_threshold` config
+key is parsed but unused.
 
 **How Sentinel Shows Alerts:**
 
@@ -175,7 +178,9 @@ Footer: [BRUTE FORCE Possible brute force from 192.168.1.100 (23 attempts)]
 **How Sentinel Works:**
 
 1. **Data Collection Method**
-   - The `get_security_logs()` function starts at line 1178.
+   - The `get_security_logs()` method lives on the `SentinelMonitor`
+     class (see the class source; line numbers drift between
+     releases).
    - The function uses the same pattern as `get_proxy_stats()`.
    - Sentinel caches results for 5 seconds to reduce file reads.
    - The collector does not block the render loop.
@@ -227,11 +232,13 @@ Edit the values in the configuration file.
 "security_alerts": {
   "failed_login_threshold": 20,      // Brute force detection
   "failed_login_window": 300,        // 5 minutes
-  "suspicious_ip_threshold": 10,     // IP tracking
   "error_rate_threshold": 10,        // High error rate
   "error_rate_window": 60            // 1 minute
 }
 ```
+
+A `suspicious_ip_threshold` key from older configurations is parsed
+and ignored.
 
 **Log File Paths:**
 
@@ -265,8 +272,9 @@ Edit the values in the configuration file.
 
 - Sentinel provides 4 statistics where the minimum is 2.
 - Sentinel provides 2 time metrics where the minimum is 1.
-- Sentinel provides 3 alert rules where the minimum is 1.
-- Sentinel extracts 7 fields where the minimum is 3.
+- Sentinel provides 2 alert rules where the minimum is 1.
+- Each match extracts 2 named fields (user, IP) plus the read
+  timestamp and event type.
 - Sentinel reads logs from more than one source:
   - `auth`
   - `secure`
@@ -324,11 +332,13 @@ The example below sets a theme and thresholds.
 
 ### Tests for Log Parse
 
-- ✓ The test checks failed password attempts with SSH.
-- ✓ The test checks successful logins.
-- ✓ The test checks invalid user names.
-- ✓ The test checks permission denied events.
-- ✓ The test checks sudo commands.
+- The parsing logic itself has no dedicated automated suite today.
+  The stub-based suites in `tests/` cover config reload, intervals,
+  notifications, quick actions, the fleet guards, and the webhook
+  wire; `context/test-health.py` covers health checks.
+- Manual verification covers failed password, successful login, and
+  invalid user lines against real auth.log shapes.
+- Permission-denied events and sudo commands are not parsed (see 2).
 
 ### Alert Tests
 

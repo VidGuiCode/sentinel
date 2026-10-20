@@ -45,8 +45,10 @@ print_header() {
 
 detect_distro() {
     if [ -f /etc/os-release ]; then
-        . /etc/os-release
-        DISTRO=$ID
+        # Parse, never source: os-release is shell-shaped and root
+        # owned, but parsing removes even the theoretical code path.
+        DISTRO=$(awk -F= '/^ID=/{gsub(/["'"'"']/,"",$2); print $2; exit}' /etc/os-release)
+        DISTRO=${DISTRO:-unknown}
     elif [ -f /etc/debian_version ]; then
         DISTRO="debian"
     elif [ -f /etc/redhat-release ]; then
@@ -111,9 +113,10 @@ GITHUB_RAW="https://raw.githubusercontent.com/VidGuiCode/sentinel/main"
 install_deps "$DISTRO"
 
 echo -e "${YELLOW}[2/4] Set up sensors...${NC}"
-# Find sensors (no questions, no output)
+# Find sensors. --auto probes quietly; the old `yes |` form answered
+# every interactive prompt as root (audit A19).
 if command -v sensors-detect &> /dev/null; then
-    yes | sensors-detect >/dev/null 2>&1 || sensors-detect --auto >/dev/null 2>&1 || true
+    sensors-detect --auto >/dev/null 2>&1 || true
 fi
 echo -e "${GREEN}  Done: sensor check complete${NC}"
 
@@ -123,31 +126,63 @@ PREV_VERSION=""
 if [ -x /usr/local/bin/sentinel ]; then
     PREV_VERSION=$(installed_version)
 fi
-# Take the local file first, else fetch it from GitHub
+# Take the local file first, else fetch it from GitHub. The download
+# lands in a temp file and passes a Python syntax check (and an
+# optional pinned SHA-256 in $SENTINEL_SHA256) before anything is
+# installed: no error page, truncated body, or tampered payload ever
+# reaches /usr/local/bin (audit A5). The existing binary survives a
+# failed download untouched.
 if [ -f "$SCRIPT_DIR/sentinel-monitor.py" ]; then
-    cp "$SCRIPT_DIR/sentinel-monitor.py" /usr/local/bin/sentinel
+    install -m 755 "$SCRIPT_DIR/sentinel-monitor.py" /usr/local/bin/sentinel
 else
     echo "  Fetch from GitHub..."
-    curl -sL "$GITHUB_RAW/sentinel-monitor.py" -o /usr/local/bin/sentinel
+    TMP_SRC=$(mktemp) || { echo "mktemp failed" >&2; exit 1; }
+    if ! curl -fsSL "$GITHUB_RAW/sentinel-monitor.py" -o "$TMP_SRC"; then
+        rm -f "$TMP_SRC"
+        echo -e "${RED}Download failed. Existing binary kept, nothing installed.${NC}" >&2
+        exit 1
+    fi
+    if ! python3 -m py_compile "$TMP_SRC" 2>/dev/null; then
+        rm -f "$TMP_SRC"
+        echo -e "${RED}Downloaded file is not valid Python. Nothing installed.${NC}" >&2
+        exit 1
+    fi
+    if [ -n "$SENTINEL_SHA256" ]; then
+        if ! echo "$SENTINEL_SHA256  $TMP_SRC" | sha256sum -c - >/dev/null 2>&1; then
+            rm -f "$TMP_SRC"
+            echo -e "${RED}SHA-256 mismatch (expected \$SENTINEL_SHA256). Nothing installed.${NC}" >&2
+            exit 1
+        fi
+    fi
+    install -m 755 "$TMP_SRC" /usr/local/bin/sentinel || {
+        rm -f "$TMP_SRC"
+        echo -e "${RED}install failed. Nothing installed.${NC}" >&2
+        exit 1
+    }
+    rm -f "$TMP_SRC"
 fi
-chmod 755 /usr/local/bin/sentinel
 
 # Create short alias
 ln -sf /usr/local/bin/sentinel /usr/local/bin/sen
 echo -e "${GREEN}  Done: installed to /usr/local/bin/sentinel${NC}"
 
 echo -e "${YELLOW}[4/4] Set up shell aliases...${NC}"
-# Find the user who ran sudo
+# Find the user who ran sudo. Look the home up with getent, never
+# eval: the old `eval echo ~$REAL_USER` ran shell metacharacters in
+# the name as root (audit A10).
 REAL_USER="${SUDO_USER:-$USER}"
-REAL_HOME=$(eval echo ~$REAL_USER)
+REAL_HOME=$(getent passwd "$REAL_USER" 2>/dev/null | cut -d: -f6)
+[ -z "$REAL_HOME" ] && REAL_HOME=/root
 
 # Add the lines to user bashrc when missing
 if ! grep -q "alias sentinel=" "$REAL_HOME/.bashrc" 2>/dev/null; then
-    echo "" >> "$REAL_HOME/.bashrc"
-    echo "# Sentinel System Monitor" >> "$REAL_HOME/.bashrc"
-    echo "alias sentinel='/usr/local/bin/sentinel'" >> "$REAL_HOME/.bashrc"
-    echo "alias sen='/usr/local/bin/sentinel'" >> "$REAL_HOME/.bashrc"
-    chown $REAL_USER:$REAL_USER "$REAL_HOME/.bashrc"
+    {
+        echo ""
+        echo "# Sentinel System Monitor"
+        echo "alias sentinel='/usr/local/bin/sentinel'"
+        echo "alias sen='/usr/local/bin/sentinel'"
+    } >> "$REAL_HOME/.bashrc"
+    chown "$REAL_USER:$REAL_USER" "$REAL_HOME/.bashrc" 2>/dev/null || true
 fi
 echo -e "${GREEN}  Done: aliases set${NC}"
 

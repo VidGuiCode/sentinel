@@ -66,8 +66,12 @@ def stub(**fields):
 
 
 def write_config(path, payload):
-    with open(path, 'w') as f:
-        json.dump(payload, f)
+    pathlib.Path(path).write_text(json.dumps(payload))
+
+
+def write_bad(path):
+    """Write one malformed config file, the input for the error paths."""
+    pathlib.Path(path).write_text('{bad json')
 
 
 # Temp files live in the repo tree: the sandbox blocks writes to the
@@ -78,7 +82,7 @@ os.makedirs(_TMP, exist_ok=True)
 
 
 # version tag
-check('version is 0.6.4', sm.VERSION == '0.6.4')
+check('version is 0.6.7', sm.VERSION == '0.6.7')
 
 # config_mtime: missing path gives 0.0
 check('mtime missing is 0.0',
@@ -96,8 +100,7 @@ if True:
     check('load_from tags source', got.get('_loaded_from') == path)
     check('load_from tags mtime', got.get('_config_mtime', 0.0) > 0.0)
     # bad json keeps defaults and records the error
-    with open(path, 'w') as f:
-        f.write('{bad json')
+    write_bad(path)
     bad = sm.load_config_from(path)
     check('bad file records error', '_config_error' in bad)
     check('bad file keeps theme default', bad.get('theme') == 'default')
@@ -122,8 +125,7 @@ if True:
     check('reload takes file rate', new.get('refresh_rate') == 5)
     check('reload refreshes mtime', new.get('_config_mtime', 0.0) > 0.0)
     # bad file keeps old live values and records the error
-    with open(path, 'w') as f:
-        f.write('{bad json')
+    write_bad(path)
     keep = sm.reload_config({'theme': 'nord', '_loaded_from': path,
                              '_config_mtime': 1.0, '_cli_keys': []})
     check('reload bad file keeps live', keep.get('theme') == 'nord')
@@ -154,8 +156,7 @@ if True:
     check('maybe new mtime applies theme', m2.theme_name == 'dracula')
     # bad file edit: no reload, old values stay
     m2.config['_config_mtime'] = 0.0
-    with open(path, 'w') as f:
-        f.write('{bad json')
+    write_bad(path)
     check('maybe bad file is false', sm.maybe_reload_config(m2) is False)
     check('maybe bad file keeps theme', m2.theme_name == 'dracula')
 
@@ -221,8 +222,7 @@ if True:
     m3.config = sm.load_config_from(path)
     m3.theme_name = 'nord'
     m3.config['_config_mtime'] = 0.0
-    with open(path, 'w') as f:
-        f.write('{bad json')
+    write_bad(path)
     check('maybe bad edit is false', sm.maybe_reload_config(m3) is False)
     check('bad edit keeps live theme', m3.theme_name == 'nord')
     check('bad edit records error text',
@@ -294,8 +294,7 @@ os.makedirs(os.path.join(tmp, '.config', 'sentinel'), exist_ok=True)
 if True:
     bad_path = os.path.join(tmp, '.config', 'sentinel', 'config.json')
     good_path = os.path.join(tmp, '.sentinel.json')
-    with open(bad_path, 'w') as f:
-        f.write('{bad json')
+    write_bad(bad_path)
     write_config(good_path, {'theme': 'nord'})
     saved_home = os.environ.get('USERPROFILE')
     saved_home2 = os.environ.get('HOME')

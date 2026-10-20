@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  suites:
+    name: suites (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ['3.8', '3.9', '3.10', '3.11', '3.12', '3.13']
+        include:
+          # The two platforms the security audit verified on:
+          # Linux with the oldest and newest supported CPythons,
+          # plus one Windows run (the wire test binds loopback only,
+          # so it is safe on shared runners).
+          - os: windows-latest
+            python: '3.13'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Byte-compile the monitor
+        run: python -m py_compile sentinel-monitor.py
+      - name: Stub suites (reload, actions, intervals, notify, fleet guard)
+        run: |
+          python tests/test-reload.py
+          python tests/test-actions.py
+          python tests/test-intervals.py
+          python tests/test-notify.py
+          python tests/test-fleet-guard.py
+      - name: Wire suite (loopback-only live webhook checks)
+        run: python tests/test-webhook-wire.py
+      - name: Context suites (health, dump)
+        run: |
+          python context/test-health.py
+          python context/test-dump.py
+
+  smoke:
+    name: smoke (linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Version prints
+        run: python sentinel-monitor.py --version
+      - name: Dump emits one valid JSON line
+        run: |
+          python sentinel-monitor.py --dump | python -c "import json,sys; d=json.loads(sys.stdin.read()); assert d['sentinel_version']; print('dump ok')"
+      - name: Installer parses
+        run: bash -n install-sentinel.sh
+      - name: Test-notify refuses a bad notifications config
+        run: |
+          printf '{"notifications": {"webhooks": [], "cooldown": 0}}' > /tmp/cfg.json
+          if python sentinel-monitor.py --test-notify --config /tmp/cfg.json; then
+            echo "expected exit 1 for cooldown 0, got 0"
+            exit 1
+          fi

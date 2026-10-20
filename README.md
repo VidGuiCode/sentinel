@@ -6,26 +6,10 @@ Python file holds all code. It uses only the standard library. It runs on
 hosts with small CPUs and small memory.
 
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
+![CI](https://github.com/VidGuiCode/sentinel/actions/workflows/ci.yml/badge.svg)
 ![Python](https://img.shields.io/badge/python-3.6+-green.svg)
 ![Platform](https://img.shields.io/badge/platform-linux-lightgrey.svg)
-![Version](https://img.shields.io/badge/version-0.6.4-cyan.svg)
-
-```
-+------------------ CPU (12 cores, 15.5%) ------------------+------------------ MEM (22.2%) ------------------+------ NET (eth0, 10Gbps) ------+
-|  0 [------------------------]   4 [------------------------]  |  [================================]  |  172.17.0.2                              |
-|  1 [------------------------]   5 [------------------------]  |                                        |  down 0.0 KB/s  //////////////////////  |
-|  2 [------------------------]   6 [------------------------]  |                                        |  up   0.0 KB/s  //////////////////////  |
-|  3 [------------------------]   7 [------------------------]  |                                     ___  |  signal: [####------]                   |
-|  4.70GHz   0C  N/A  load 5.02 5.11 5.89  up 0d 1h 21m         |  3.4G/15.2G                           ___  |                                            |
-+------------------ DISKS ------------------+------------------- POWER ------------------+
-|  /      [========================]    3%  |  no power data (RAPL needs root)         |
-|  /home  [========================]    3%  |  3 tasks - python3 2.0%                  |
-+-------------------------------------------+  k8s: not installed                      +
-   quit refresh theme layout help +/- xskuap  [default] [default] [3s]                  |
-```
-
-> Real frame, caught from Sentinel with `bench/capture_frame.py`
-> (Debian container, light mode). Your host shows true facts.
+![Version](https://img.shields.io/badge/version-0.6.7-cyan.svg)
 
 ## Quick start
 
@@ -74,7 +58,7 @@ sentinel --host sentinel-hosts.json
 
 ```
   HOST               CPU%   MEM%   LOAD            UPTIME      CTNRS  PODS  ALERTS / STATUS
-  pi4                  12     44   0.50,0.40,0.30  3d 1h 2m      2/3     5  ok â—2
+  pi4                  12     44   0.50,0.40,0.30  3d 1h 2m      2/3     5  ok ●2
   vps-ams               8     61   0.20,0.15,0.10  12d 4h 9m     4/4     0  ok
   homelab               -      -   -               -             -       -  ERR: timeout after 15s
 
@@ -82,7 +66,7 @@ sentinel --host sentinel-hosts.json
 ```
 
 Each row shows CPU, RAM, load, uptime, containers, pods, and alerts.
-A green `â—2` means 2 health checks pass. A red `âœ—1` means 1 fails.
+A green `●2` means 2 health checks pass. A red `✗1` means 1 fails.
 A dark host states the cause: timeout, auth failure, or lost file.
 
 - Press `Enter` to open SSH to the marked host and start Sentinel on it.
@@ -99,7 +83,7 @@ Sentinel is a workbench, not just a view. Each act asks first.
 | `x` | Restart the marked container (asks first) |
 | `s` | Stop the marked container (asks first) |
 | `k` | Type a PID, then kill it (asks first, guards PID 1 and Sentinel) |
-| `u` | Count OS updates (apt, dnf, pacman, apk, zsh) |
+| `u` | Count OS updates (apt, dnf, pacman) |
 | `a` | Install the counted updates (asks first, needs `u` first) |
 | `p` | Ping a host, see latency in plain text |
 
@@ -121,9 +105,13 @@ A container can run while the app in it dies. Sentinel probes the app.
 }
 ```
 
-- A green `â—` near the name means the app answers. A red `âœ—` means it fails.
+- A green `●` near the name means the app answers. A red `✗` means it fails.
 - A short name matches part of the name: `web` matches `project-web-1`.
   A full name always wins.
+- A link-local target (the cloud-metadata range) is refused before any
+  request, in every IPv6 alias form, and every redirect hop is
+  re-checked before it is followed. Plain LAN and `localhost` checks
+  stay allowed.
 - A shut listener port raises a `PORT CLOSED` alert. A failed app raises
   a `SERVICE DOWN` alert.
 - The fleet table shows the same marks per host.
@@ -206,6 +194,8 @@ with zero restart.
 | `i` | Check public IP |
 | `Up`/`Down` | Move container mark |
 | `x` / `s` / `k` / `u` / `a` / `p` | Acts (see Fix things here) |
+| `y` / `n` / `Esc` | Confirm or cancel an act |
+| `j` / `k` / `Enter` | In fleet mode: mark host, open SSH |
 | `+` | Faster refresh (min 1s) |
 | `-` | Slower refresh (max 10s) |
 
@@ -244,6 +234,10 @@ journalctl -u sentinel -f
 ## Config file
 
 Create it with `sentinel --init-config`, then edit to fit the host.
+The file is created readable only by your user (0600). If an older
+install left it group/world-readable, run
+`chmod 600 ~/.config/sentinel/config.json` - webhook URLs in it are
+secrets.
 Health checks and listeners are off till you set them.
 Edits act at once. Sentinel reads the file on each refresh.
 No restart serves for safe keys (theme, limits, checks).
@@ -273,7 +267,6 @@ No restart serves for safe keys (theme, limits, checks).
   "security_alerts": {
     "failed_login_threshold": 20,
     "failed_login_window": 300,
-    "suspicious_ip_threshold": 10,
     "error_rate_threshold": 10,
     "error_rate_window": 60
   },
@@ -282,6 +275,92 @@ No restart serves for safe keys (theme, limits, checks).
     "nextcloud": {"url": "http://localhost:8080/login", "expect": 200}
   },
   "listeners": [22, 80, 443]
+}
+```
+
+`intervals` sets a refresh interval per panel. It maps a collector
+name to seconds.
+
+```json
+{
+  "intervals": {
+    "docker": 10,
+    "security": 2
+  }
+}
+```
+
+The known names and built-in defaults, in seconds, are: `docker` 5,
+`docker_df` 30, `kubernetes` 15, `wireguard` 10, `proxy` 5 (10 in
+light mode), `security` 5, `processes` 5, `public_ip` 300,
+`update_check` 86400 (604800 in light mode), `probes` 30, `ssid` 60,
+and `health` 30. The default `{}` keeps these defaults.
+
+- Edits act at once: each collector re-reads its interval every
+  cycle, no restart.
+- A removed entry restores that panel's default. An emptied key
+  restores every default.
+- An explicit value wins over the light-mode derivation.
+- The range is 1 to 604800 seconds.
+- A bad value (unknown name, out of range, wrong type) rejects the
+  whole key: the old cadence stays, and the footer notes the cause.
+- `sentinel --dump` includes the effective `intervals` map, so a
+  host reports how fresh its own panels are.
+
+`notifications` sends each panel alert to webhooks. It holds a list
+of `webhooks` and a `cooldown` in seconds.
+
+```json
+{
+  "notifications": {
+    "webhooks": ["https://discord.com/api/webhooks/..."],
+    "cooldown": 300
+  }
+}
+```
+
+- An alert state change POSTs one JSON object to each webhook. It
+  fires for every alert the panel already raises: CPU, TEMP, MEM,
+  BATTERY, DOCKER STOPPED, SERVICE DOWN, PORT CLOSED, K8S
+  FAILED/PENDING, and the security alerts.
+- Three events fire: `fired` for a new alert, `still firing` for the
+  same alert after the cooldown passed, `resolved` when the alert
+  clears. The cooldown is the minimum seconds between two sends for
+  the same alert name (60-86400, default 300).
+- One notification state covers one alert name. Two containers down
+  at once merge into one notification; the cooldown reminder catches
+  the second.
+- The body carries the same line under four keys: `title`, `message`,
+  `content`, `text`. Discord, Slack, and Gotify-style endpoints all
+  find their field. `title` is `Sentinel <hostname>`.
+- Edits act at once: `notifications` is a safe key, no restart.
+  Delivery runs on one background thread that starts on the first
+  event.
+- Light mode skips webhook delivery (HTTP needs `urllib`, ~2MB RSS,
+  the same promise as the health checks). `--dump` and fleet probes
+  never send notifications; the panel and `--service` mode do.
+- Each webhook URL passes the same guard as the health checks:
+  http/https only, the host must resolve, link-local addresses (the
+  cloud-metadata range) are refused - in every IPv6 alias form, on
+  every redirect hop. LAN and localhost webhooks (self-hosted
+  Gotify/ntfy) stay allowed. Note the refusal covers the link-local
+  range used by AWS/GCP/Azure-style metadata; metadata services on
+  other addresses (Alibaba `100.100.100.200`, Oracle `192.0.0.192`)
+  are not blocked - restrict them at the network layer if that
+  matters on such hosts.
+- Run `sentinel --test-notify` to verify the setup. It sends one test
+  message to every webhook, prints `OK`/`FAIL` per URL, exits 0 on
+  full success and 1 on any failure.
+
+`allow_sudo_wg` gates one privilege use in the WireGuard panel. When
+`false` (the default), a plain `wg show` permission failure just marks
+the panel `no permission`. When `true`, Sentinel retries through
+`sudo -n wg show` without asking. Set it only when you want the panel
+to spend the invoking user's passwordless sudo rights.
+
+```json
+{
+  "allow_sudo_wg": false
 }
 ```
 
@@ -314,7 +393,11 @@ acts in WSL2.
 `bench/` measures CPU, RSS, wakeups, and throttle facts in simulated
 host profiles (Pi 3, Pi 4). `bench/capture_frame.py` catches true
 screen frames from a pty, so tests assert on what users see. ARM smoke
-tests pass 16 of 16 under QEMU.
+tests pass 16 of 16 under QEMU. The `tests/` directory holds six
+suites - reload, actions, intervals, notify, fleet guard, and a
+loopback-only webhook wire test - with about 230 checks in total. No
+check starts a collector, a child process, or a non-loopback
+connection.
 
 Worst CPU burst on a Pi 3 profile: **12.9% in v0.5.1, 1.3% in v0.6.0.**
 Full facts in [PERFORMANCE.md](PERFORMANCE.md).
@@ -323,13 +406,24 @@ Full facts in [PERFORMANCE.md](PERFORMANCE.md).
 
 Full facts for each change stay in [CHANGELOG.md](CHANGELOG.md).
 
+- **v0.6.7** - Security hardening from a full audit (see
+  [SECURITY_AUDIT.md](SECURITY_AUDIT.md)): ssh option-injection and
+  SSRF guard fixes, JSON webhook delivery on the wire, hardened
+  installer and service unit, and a CI pipeline that runs every suite
+  on Ubuntu (Python 3.8-3.13) and Windows.
+- **v0.6.6** - Webhook notifications: a new `notifications` key
+  POSTs every panel alert to Discord, Slack, or Gotify-style
+  endpoints. Edits apply live, no restart. `--test-notify` verifies
+  the setup.
+- **v0.6.5** - Per-panel refresh intervals: a new `intervals` key
+  maps each panel to seconds. Edits apply live, no restart.
 - **v0.6.4** - Config hot-reload: file edits act at once, no restart.
   Safe keys (theme, limits, checks) apply live. Held keys
   (`light_mode`, CLI flags) wait for restart and state it.
 - **v0.6.3** - Quick acts with a confirm step: restart/stop containers,
   kill by PID, count and install OS updates, ping hosts.
 - **v0.6.2** - Health checks per container plus TCP listener checks.
-  `â—`/`âœ—` marks in Docker, fleet, and `--dump`.
+  `●`/`✗` marks in Docker, fleet, and `--dump`.
 - **v0.6.1** - Fleet mode (`--host`): one table for the full homelab
   through plain SSH. Zero agent.
 - **v0.6.0** - Collectors that do not block, zero child acts on the

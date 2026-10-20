@@ -70,6 +70,7 @@ def require_curses():
 
 import time
 import os
+import queue
 import re
 import sys
 import copy
@@ -89,27 +90,55 @@ from datetime import datetime, timedelta
 from collections import deque
 from pathlib import Path
 
-VERSION = "0.6.4"
+VERSION = "0.6.7"
 
 # Profile record (active only when SENTINEL_PROFILE holds a path)
 _PROFILE_PATH = os.environ.get('SENTINEL_PROFILE')
 _RUN_CMD_COUNT = 0
 
 # Debug log (active only when SENTINEL_DEBUG holds a true value):
-# feature_status changes and frame-skip numbers go to /tmp/sentinel-debug.log
+# feature_status changes and frame-skip numbers go to a per-uid file
+# under /tmp, opened without following symlinks (audit A7/A13).
 _DEBUG_ENABLED = os.environ.get('SENTINEL_DEBUG', '') not in ('', '0')
-_DEBUG_PATH = '/tmp/sentinel-debug.log'
+_UID = os.getuid() if hasattr(os, 'getuid') else 0
+_DEBUG_PATH = f'/tmp/sentinel-debug-{_UID}.log'
+
+
+def _safe_append(path, line):
+    """Append one line to a file without following symlinks.
+
+    Crash and debug logs land in the world-writable /tmp tree. A plain
+    open(path, 'a') follows a pre-planted symlink and appends to the
+    target as the running user (root under `sudo sentinel` or the
+    service). Open with O_NOFOLLOW, 0600, and a per-uid name instead.
+    Failures stay silent: a logging path must never crash the loop.
+    """
+    flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT
+             | getattr(os, 'O_NOFOLLOW', 0))
+    try:
+        fd = os.open(path, flags, 0o600)
+        try:
+            os.write(fd, line if isinstance(line, bytes) else line.encode(
+                'utf-8', 'replace'))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
 
 
 def _debug_log(msg):
     """Write one line to the debug log. Do nothing when SENTINEL_DEBUG is off."""
     if not _DEBUG_ENABLED:
         return
-    try:
-        with open(_DEBUG_PATH, 'a') as f:
-            f.write(f"{datetime.now().isoformat(timespec='seconds')} {msg}\n")
-    except OSError:
-        pass
+    _safe_append(_DEBUG_PATH,
+                 f"{datetime.now().isoformat(timespec='seconds')} {msg}\n")
+
+
+def _crash_log(exc, where=''):
+    """Record one render-loop exception (audit A6: was a plain append
+    to the fixed /tmp/sentinel.log, a symlink target for root)."""
+    _safe_append(f'/tmp/sentinel-{_UID}.log',
+                 f"{datetime.now()}: {where}{type(exc).__name__}: {exc}\n")
 
 # Layout modes
 LAYOUT_MODES = ['default', 'cpu', 'network', 'docker', 'security', 'minimal']
@@ -119,6 +148,11 @@ DEFAULT_CONFIG = {
     'theme': 'default',
     'layout': 'default',
     'refresh_rate': 2,
+    # Per-panel cadence (v0.6.5): one refresh interval per collector,
+    # in seconds. An empty map keeps the code defaults. Names must be
+    # known collectors (COLLECTOR_NAMES); values are seconds 1-604800.
+    # A set value wins over the light-mode derivation.
+    'intervals': {},
     'alerts': {
         'cpu_high': 85,
         'cpu_critical': 95,
@@ -133,6 +167,10 @@ DEFAULT_CONFIG = {
     'show_vpn': True,
     'public_ip_check': True,
     'light_mode': False,
+    # WireGuard panel: when true, a plain `wg show` permission failure
+    # retries through `sudo -n wg` without asking. Off by default:
+    # silently spending passwordless sudo is not a default (audit A16).
+    'allow_sudo_wg': False,
     'log_file': '/var/log/sentinel.log',
     'proxy_logs': {
         'nginx': '/var/log/nginx/access.log',
@@ -146,7 +184,6 @@ DEFAULT_CONFIG = {
     'security_alerts': {
         'failed_login_threshold': 20,
         'failed_login_window': 300,  # 5 minutes in seconds
-        'suspicious_ip_threshold': 10,
         'error_rate_threshold': 10,
         'error_rate_window': 60,  # 1 minute in seconds
     },
@@ -159,7 +196,325 @@ DEFAULT_CONFIG = {
     'listeners': [
         # 22, 80, 443,
     ],
+    # Webhook notifications (v0.6.6): alert state changes queue to one
+    # background POST. Empty webhooks keep the feature off. The body is
+    # one JSON object with title/message/content/text, so Discord,
+    # Slack, and Gotify-style endpoints all find their field.
+    'notifications': {
+        'webhooks': [
+            # 'https://discord.com/api/webhooks/...',
+        ],
+        'cooldown': 300,
+    },
 }
+
+# Collector names a user may retune in config (`intervals`). Keep in
+# sync with the registration block in SentinelMonitor.__init__.
+COLLECTOR_NAMES = frozenset({
+    'docker', 'docker_df', 'kubernetes', 'wireguard', 'proxy',
+    'security', 'processes', 'public_ip', 'update_check', 'probes',
+    'ssid', 'health',
+})
+
+
+def valid_intervals(value):
+    """True when `intervals` is a clean {collector_name: seconds} map.
+
+    One bad name or value fails the whole key, same policy as the
+    other config keys: the old live value stays and the note says why.
+    The ceiling is a week, so a light-mode `update_check: 604800`
+    stays legal."""
+    if not isinstance(value, dict):
+        return False
+    for name, seconds in value.items():
+        if name not in COLLECTOR_NAMES:
+            return False
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+            return False
+        if not 1 <= seconds <= 604800:
+            return False
+    return True
+
+
+def valid_notifications(value):
+    """True when `notifications` is a clean webhook config.
+
+    webhooks holds up to 10 http(s) URLs; cooldown is seconds between
+    two sends for the same alert name. One bad entry fails the whole
+    key, same policy as the other config keys."""
+    if not isinstance(value, dict):
+        return False
+    hooks = value.get('webhooks')
+    if not isinstance(hooks, list) or len(hooks) > 10:
+        return False
+    for url in hooks:
+        if not isinstance(url, str) or not url.startswith(('http://', 'https://')):
+            return False
+    cooldown = value.get('cooldown', 300)
+    if isinstance(cooldown, bool) or not isinstance(cooldown, (int, float)):
+        return False
+    if not 60 <= cooldown <= 86400:
+        return False
+    return True
+
+
+def _resolve_host(host, timeout=3.0):
+    """Resolve a host with a hard timeout. Return addrinfo or None.
+
+    getaddrinfo has no timeout parameter; one hung resolver would stall
+    the health collector pass and the notify worker. Run the lookup in
+    a daemon thread and fail closed when it does not answer in time.
+    """
+    result = []
+
+    def _lookup():
+        try:
+            result.append(socket.getaddrinfo(host, None))
+        except OSError:
+            result.append(None)
+
+    t = threading.Thread(target=_lookup, daemon=True)
+    t.start()
+    t.join(timeout)
+    return result[0] if result else None
+
+
+def _guard_ip(ip):
+    """Unwrap IPv6 aliases of IPv4 before the link-local check.
+
+    Python before 3.9.19/3.10.14/3.11.9/3.12.4 (pre-CVE-2024-4032)
+    reports is_link_local False for ::ffff:169.254.169.254, and NAT64
+    prefixes hide the v4 the same way. Unwrap both here so the verdict
+    does not depend on the stdlib patch level (audit A2).
+    """
+    import ipaddress
+    addr = ipaddress.ip_address(ip)
+    if addr.version == 6:
+        if addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        elif addr in ipaddress.IPv6Network('64:ff9b::/96'):
+            addr = ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+    return addr
+
+
+def _url_guard_full(url):
+    """Guard one URL and return (reason, host, infos).
+
+    reason is None when the URL may be fetched; host and infos are the
+    validated hostname and its resolved addresses, for pinning during
+    the fetch (see _guarded_open). Checks: http/https scheme, the host
+    resolves inside the timeout, and no resolved address (after IPv6
+    alias unwrapping) is link-local. Plain LAN and localhost targets
+    stay allowed - that is the use case.
+    """
+    if not isinstance(url, str) or not url.startswith(('http://', 'https://')):
+        return 'bad url (need http:// or https://)', None, None
+    import urllib.parse  # deferred with the rest of urllib
+    host = urllib.parse.urlsplit(url).hostname
+    if not host:
+        return 'bad url (no host)', None, None
+    infos = _resolve_host(host)
+    if infos is None:
+        return f'cannot resolve {host[:40]}', None, None
+    for info in infos:
+        try:
+            if _guard_ip(info[4][0]).is_link_local:
+                return 'blocked url (link-local host)', None, None
+        except ValueError:
+            return f'bad address for {host[:40]}', None, None
+    return None, host, [i[4][0] for i in infos]
+
+
+def _url_guard_detail(url):
+    """Return a refusal reason for a user-supplied URL, or None to allow."""
+    reason, _host, _infos = _url_guard_full(url)
+    return reason
+
+
+# DNS pinning (audit A2): the guard resolves the host once, but urllib
+# resolves again at connect time. That second, independent lookup is
+# the DNS-rebinding window. While a fetch is pinned, getaddrinfo hands
+# out the already-validated addresses for that host (re-wrapped in the
+# caller's own family/type/port) and delegates everything else to the
+# real resolver. Pins are reference-counted per host (overlapping
+# fetches of one host do not unpin each other), redirect-hop pins are
+# released when the outer fetch ends, and the patch is installed once
+# and never removed.
+_PIN_LOCK = threading.Lock()
+_PINNED = {}          # host -> [ips, refcount]
+_PINNED_INSTALLED = False
+_PINNED_REAL_GETADDRINFO = None
+
+
+def _pin_acquire(host, ips):
+    with _PIN_LOCK:
+        entry = _PINNED.get(host)
+        if entry is not None and entry[0] == list(ips):
+            entry[1] += 1
+        else:
+            _PINNED[host] = [list(ips), 1]
+
+
+def _pin_release(host):
+    with _PIN_LOCK:
+        entry = _PINNED.get(host)
+        if entry is not None:
+            entry[1] -= 1
+            if entry[1] <= 0:
+                _PINNED.pop(host, None)
+
+
+def _pin_install():
+    global _PINNED_INSTALLED, _PINNED_REAL_GETADDRINFO
+    with _PIN_LOCK:
+        if _PINNED_INSTALLED:
+            return
+        _PINNED_REAL_GETADDRINFO = socket.getaddrinfo
+
+        def _pinned_getaddrinfo(host, *args, **kwargs):
+            def _arg(index, name, default):
+                if name in kwargs:
+                    return kwargs[name]
+                if len(args) > index:
+                    return args[index]
+                return default
+
+            with _PIN_LOCK:
+                entry = _PINNED.get(host)
+            if entry is None:
+                return _PINNED_REAL_GETADDRINFO(host, *args, **kwargs)
+            ips = entry[0]
+            # args are (port, family, type, proto, flags) after host
+            port_v = _arg(0, 'port', 0)
+            family = _arg(1, 'family', 0)
+            socktype = _arg(2, 'type', 0) or socket.SOCK_STREAM
+            proto = _arg(3, 'proto', 0)
+            try:
+                port = int(port_v or 0)
+            except (TypeError, ValueError):
+                port = 0
+            out = []
+            for ip in ips:
+                af = socket.AF_INET6 if ':' in ip else socket.AF_INET
+                if family and af != family:
+                    continue
+                if af == socket.AF_INET6:
+                    # A numeric scope (0) or its name keeps connect()
+                    # happy; an empty string raised TypeError on every
+                    # IPv6 connect (review bug 1). Split %scope first.
+                    if '%' in ip:
+                        addr, scope = ip.split('%', 1)
+                    else:
+                        addr, scope = ip, 0
+                    sa = (addr, port, 0, scope)
+                else:
+                    sa = (ip, port)
+                out.append((af, socktype, proto, '', sa))
+            return out
+
+        socket.getaddrinfo = _pinned_getaddrinfo
+        _PINNED_INSTALLED = True
+
+
+class _PinnedResolution:
+    """Pin one hostname to its validated addresses for one fetch."""
+
+    def __init__(self, host, ips):
+        self._host = host
+        self._ips = list(ips or [])
+
+    def __enter__(self):
+        _pin_install()
+        _pin_acquire(self._host, self._ips)
+        return self
+
+    def __exit__(self, *exc):
+        _pin_release(self._host)
+        return False
+
+
+_GUARDED_HANDLER_BY_MOD = {}
+
+
+def _guarded_opener_cls(urllib_request):
+    """Build (once per urllib module) a redirect handler that re-runs
+    the url guard on every hop.
+
+    The stock opener follows 3xx without any re-check, so a public URL
+    that redirects to 169.254.169.254 defeated the guard (audit A2).
+    Each hop is guarded and its host pinned before it is followed.
+    """
+    cls = _GUARDED_HANDLER_BY_MOD.get(urllib_request)
+    if cls is not None:
+        return cls
+
+    class _GuardedRedirectHandler(urllib_request.HTTPRedirectHandler):
+        def __init__(self):
+            super().__init__()
+            # Hop pins acquired by this fetch; _guarded_open releases
+            # them when the fetch ends (review bug 2: they used to
+            # stay in the registry forever, freezing that host's DNS
+            # for the process lifetime).
+            self.extra_pins = []
+
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            reason, host, ips = _url_guard_full(newurl)
+            if reason is not None:
+                raise OSError(f'redirect refused: {reason}')
+            if host and ips:
+                _pin_install()
+                _pin_acquire(host, ips)
+                self.extra_pins.append(host)
+            return super().redirect_request(
+                req, fp, code, msg, headers, newurl)
+
+    _GUARDED_HANDLER_BY_MOD[urllib_request] = _GuardedRedirectHandler
+    return _GuardedRedirectHandler
+
+
+def _guarded_open(urllib_request, url, req, timeout=5):
+    """Guard `url`, pin its host, then open the prepared Request.
+
+    Raise OSError with the guard reason when the URL is refused, so the
+    callers' existing `except (OSError, ValueError)` paths report the
+    cause the same way a transport failure would. Redirect hops re-run
+    the guard (see _guarded_opener_cls); their pins release here when
+    the fetch ends.
+    """
+    reason, host, ips = _url_guard_full(url)
+    if reason is not None:
+        raise OSError(reason)
+    handler = _guarded_opener_cls(urllib_request)()
+    opener = urllib_request.build_opener(handler)
+    with _PinnedResolution(host, ips):
+        try:
+            return opener.open(req, timeout=timeout)
+        finally:
+            for pinned_host in handler.extra_pins:
+                _pin_release(pinned_host)
+
+
+def _webhook_post(urllib_request, url, payload, timeout=5):
+    """POST one JSON payload to a webhook. Return (ok, detail).
+
+    urllib.request is a parameter, not an import: the notifier worker
+    is the only caller that loads it, so a config with no webhooks
+    never pays its RSS. The headers ride on the Request object itself:
+    opener-level addheaders lose to urllib's automatic form-urlencoded
+    default (the unredirected header wins the merge), so JSON endpoints
+    rejected deliveries that looked configured (audit A4). The URL and
+    every redirect hop pass the guard, with DNS pinned (audit A2).
+    """
+    try:
+        data = json.dumps(payload).encode('utf-8')
+        req = urllib_request.Request(
+            url, data=data, method='POST',
+            headers={'User-Agent': f'sentinel/{VERSION}',
+                     'Content-Type': 'application/json'})
+        with _guarded_open(urllib_request, url, req, timeout=timeout) as resp:
+            return (200 <= resp.status < 300, f'HTTP {resp.status}')
+    except (OSError, ValueError) as e:
+        return (False, str(e)[:80])
 
 # Color themes
 def _curses_color(name, fallback):
@@ -387,14 +742,29 @@ def maybe_reload_config(monitor):
 
 
 def save_default_config():
-    """Write the default configuration file to the user configuration directory."""
+    """Write the default configuration file to the user configuration
+    directory.
+
+    The file is created 0600 and the directory 0700: users paste
+    webhook URLs into this file, and those are bearer tokens no other
+    local account should read (audit A7). An existing file is never
+    overwritten or written through (O_EXCL): --init-config must not
+    clobber a working config or follow a planted symlink (audit A14).
+    Return the path, or None when the file already exists.
+    """
     config_dir = Path.home() / '.config' / 'sentinel'
-    config_dir.mkdir(parents=True, exist_ok=True)
+    config_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     config_path = config_dir / 'config.json'
-    
-    with open(config_path, 'w') as f:
-        json.dump(DEFAULT_CONFIG, f, indent=2)
-    
+    if config_path.exists() or config_path.is_symlink():
+        return None
+    data = json.dumps(DEFAULT_CONFIG, indent=2).encode('utf-8')
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
+             | getattr(os, 'O_NOFOLLOW', 0))
+    fd = os.open(config_path, flags, 0o600)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
     return config_path
 
 
@@ -506,16 +876,59 @@ def parse_ping_avg(output):
 
 
 def validate_action_pid(text, self_pid):
-    """Check typed PID text. Return (pid, None) or (None, reason)."""
+    """Check typed PID text. Return (pid, None) or (None, reason).
+
+    isdecimal (not isdigit) plus a bound: isdigit also accepts glyphs
+    like a superscript digit whose int() then raises, and an unbounded
+    digit run makes os.kill raise OverflowError that the caller does
+    not catch (audit A11). Linux pid_max caps real PIDs.
+    """
     part = (text or '').strip()
-    if not part.isdigit():
+    if not part.isdecimal():
         return None, 'type digits only'
-    pid = int(part)
+    try:
+        pid = int(part)
+    except ValueError:
+        return None, 'type digits only'
     if pid <= 1:
         return None, 'PID 1 runs the init process'
+    if pid > 4194304:  # the kernel pid_max ceiling
+        return None, 'PID too large for this host'
     if pid == self_pid:
         return None, 'that PID is Sentinel itself'
     return pid, None
+
+
+def _proc_starttime(pid):
+    """Read field 22 of /proc/<pid>/stat, or None when unreadable.
+
+    The starttime identifies one incarnation of a PID; a recycled PID
+    shows a different value (audit A12).
+    """
+    try:
+        with open(f'/proc/{int(pid)}/stat', 'r') as f:
+            parts = f.read().rsplit(') ', 1)[1].split()
+        return parts[19]
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _proc_alive(pid, starttime):
+    """True when pid still names the same process it named at starttime.
+
+    With no /proc (non-Linux probes) fall back to signal-0 existence,
+    which is the pre-audit behavior.
+    """
+    current = _proc_starttime(pid)
+    if current is not None and starttime is not None:
+        return current == starttime
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
 
 
 def validate_ping_host(text):
@@ -841,7 +1254,7 @@ class Collector:
 class SentinelMonitor:
     """System monitor with a single-screen adaptive layout."""
 
-    def __init__(self, config=None, service_mode=False):
+    def __init__(self, config=None, service_mode=False, start_collectors=True):
         self.config = config or load_config()
         self.service_mode = service_mode
         self.start_time = datetime.now()
@@ -945,6 +1358,16 @@ class SentinelMonitor:
         # collector. update_data() merges the results into the snapshot.
         self.health_checks = self.config.get('health_checks', {}) or {}
         self.listeners = self.config.get('listeners', []) or []
+        # Webhook notifications (v0.6.6): alert state changes queue to
+        # one worker thread. The worker starts on the first job, so a
+        # config with no webhooks never pays the urllib RSS. The safe
+        # shape stands until apply_config validates the file value: a
+        # raw hand-edited block (cooldown 0, too many hooks) used to go
+        # live at startup and flood receivers (audit A20).
+        self.notifications = {'webhooks': [], 'cooldown': 300}
+        self._notify_queue = queue.Queue()
+        self._alert_state = {}
+        self._notify_worker_started = False
         
         # Cache /proc/stat for merged CPU reads (fast path)
         self._proc_stat_cache = None
@@ -1027,8 +1450,18 @@ class SentinelMonitor:
                 'HTTP checks need urllib (disabled in light mode)',
                 'run without --light, or set light_mode: false in the config')
         self._register_collector('health', 30, self._collect_health)
-        for collector in self.collectors.values():
-            collector.start()
+        # Per-panel cadence (v0.6.5): config overrides land before the
+        # threads start, so the first wait already uses the user value.
+        intervals = self.config.get('intervals')
+        if valid_intervals(intervals):
+            for name, seconds in intervals.items():
+                self.collectors[name].interval = seconds
+        # The dump probe passes start_collectors=False (audit A21): it
+        # must not dial public-IP or update endpoints or fire health
+        # checks on remote fleet hosts before exiting.
+        if start_collectors:
+            for collector in self.collectors.values():
+                collector.start()
 
         # Startup pass (v0.6.4): check the file values once. Bad
         # values fall back to safe facts and show in diagnostics.
@@ -1043,8 +1476,9 @@ class SentinelMonitor:
 
         Safe keys update at once: theme, layout, refresh_rate, alerts,
         health_checks, listeners, proxy_logs, security_logs,
-        security_alerts, show_per_core, show_vpn, public_ip_check.
-        They touch reads only; no thread restarts.
+        security_alerts, show_per_core, show_vpn, public_ip_check,
+        intervals, notifications. They touch reads only; no thread
+        restarts.
 
         Held keys stay for the next start: light_mode (it sizes
         history and starts collectors) and log_file. CLI keys also
@@ -1102,6 +1536,43 @@ class SentinelMonitor:
         _take('public_ip_check', lambda v: isinstance(v, bool),
               lambda v: setattr(self, 'public_ip_check', v))
 
+        def _intervals_apply(value):
+            # Live per-panel cadence (v0.6.5). Collector._loop re-reads
+            # `interval` each cycle, so no thread restart is needed.
+            # A name absent from the new map falls back to the code
+            # default, so removing one entry (or the whole key)
+            # restores stock cadence at once.
+            for name, collector in getattr(self, 'collectors', {}).items():
+                collector.interval = value.get(name, collector.base_interval)
+
+        _take('intervals', valid_intervals, _intervals_apply,
+              'need known panel, seconds 1-604800')
+
+        def _notifications_apply(value):
+            self.notifications = {'webhooks': list(value.get('webhooks') or []),
+                                  'cooldown': int(value.get('cooldown', 300))}
+            # Stub-safe like every other apply: a test stub carries only
+            # the live fields it needs, so the status map is optional.
+            status = getattr(self, '_set_feature_status', None)
+            if not callable(status):
+                return
+            hooks = self.notifications['webhooks']
+            try:
+                if not hooks:
+                    status('notify', 'unavailable', 'no webhooks configured',
+                           'set notifications.webhooks in config.json (see README)')
+                elif getattr(self, '_light_mode', False):
+                    status('notify', 'unavailable',
+                           'HTTP delivery needs urllib (disabled in light mode)',
+                           'run without --light, or set light_mode: false in the config')
+                else:
+                    status('notify', 'ok')
+            except (AttributeError, KeyError, TypeError):
+                pass  # a stub without the status map still applies webhooks
+
+        _take('notifications', valid_notifications, _notifications_apply,
+              'need webhooks list, cooldown 60-86400')
+
         def _refresh_ok(value):
             return isinstance(value, (int, float)) and 1 <= value <= 10
 
@@ -1157,7 +1628,12 @@ class SentinelMonitor:
         return note
 
     def _register_collector(self, name, interval, fn):
-        self.collectors[name] = Collector(name, interval, fn, self._collector_stop)
+        collector = Collector(name, interval, fn, self._collector_stop)
+        # Code default for this host (light mode shifts some). The
+        # `intervals` config key overrides; removing the key or one
+        # entry restores this value at once.
+        collector.base_interval = interval
+        self.collectors[name] = collector
 
     def _collector_result(self, name):
         """Return the latest published collector result. Return None when it never ran."""
@@ -1223,6 +1699,16 @@ class SentinelMonitor:
         if not self.health_checks and not self.listeners:
             self._set_feature_status('health', 'unavailable', 'no health_checks or listeners configured',
                                      "set health_checks / listeners in config.json (see README)")
+        hooks = (self.notifications or {}).get('webhooks') or []
+        if not hooks:
+            self._set_feature_status('notify', 'unavailable', 'no webhooks configured',
+                                     'set notifications.webhooks in config.json (see README)')
+        elif self._light_mode:
+            self._set_feature_status('notify', 'unavailable',
+                                     'HTTP delivery needs urllib (disabled in light mode)',
+                                     'run without --light, or set light_mode: false in the config')
+        else:
+            self._set_feature_status('notify', 'ok')
 
     def _collect_probes(self):
         """Collector (30s): repeat cheap availability and permission probes.
@@ -1507,30 +1993,21 @@ class SentinelMonitor:
         except (OSError, subprocess.SubprocessError, ValueError):
             return "", -1
 
-    def run_cmd_full(self, cmd, timeout=2, stderr=False):
-        """Act like run_cmd but return (stdout, returncode). Return -1 when
-        the process fails to start or times out."""
-        global _RUN_CMD_COUNT
-        _RUN_CMD_COUNT += 1
-        argv = cmd if isinstance(cmd, (list, tuple)) else shlex.split(cmd)
-        try:
-            result = subprocess.run(
-                argv, shell=False, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT if stderr else subprocess.DEVNULL,
-                text=True, timeout=timeout)
-            return result.stdout.strip(), result.returncode
-        except (OSError, subprocess.SubprocessError, ValueError):
-            return "", -1
-
     # Quick actions (v0.6.3). Each method below does one small task.
     # The TUI key code calls these and shows the returned message.
     # Methods that change the host (restart, stop, kill, apply) run
     # only after a confirmation step in _handle_key.
 
-    def _docker_target(self):
-        """Return the container under the cursor. Clamp the cursor first."""
+    def _docker_target(self, cid=None):
+        """Return the container under the cursor, or the one with an
+        exact id when given. Clamp the cursor first."""
         containers = (self.cache.get('docker') or {}).get('containers') or []
         if not containers:
+            return None
+        if cid is not None:
+            for container in containers:
+                if container.get('id') == cid:
+                    return container
             return None
         self._docker_cursor = max(0, min(self._docker_cursor,
                                          len(containers) - 1))
@@ -1566,18 +2043,24 @@ class SentinelMonitor:
         }
         return lines.get(kind, (f'Run {label}?', ''))
 
-    def docker_restart_target(self, dry_run=False):
-        """Restart the container under the cursor. Return a message.
+    def docker_restart_target(self, cid=None, dry_run=False):
+        """Restart the container under the cursor, or one exact id.
 
+        The confirm path passes the container id that was on screen
+        when `x` was pressed: the docker list re-sorts on every
+        collector refresh, so re-resolving the cursor then could act
+        on a different container than the one confirmed (audit A3).
         With dry_run=True, change nothing. Return the message only.
-        Tests use dry_run. The TUI passes dry_run=False after
-        confirmation.
+        Tests use dry_run.
         """
-        target = self._docker_target()
+        target = self._docker_target(cid)
         if target is None:
+            if cid:
+                return 'Container changed or went away, nothing restarted'
             return 'No containers to restart'
         label = target.get('name') or target.get('id') or '?'
-        cid = target.get('id') or ''
+        if not cid:
+            cid = target.get('id') or ''
         if dry_run:
             return f'Restart container {label}?'
         try:
@@ -1589,16 +2072,20 @@ class SentinelMonitor:
         self.wake_collector('docker')
         return f'Restarted container {label}'
 
-    def docker_stop_target(self, dry_run=False):
-        """Stop the container under the cursor. Return a message.
+    def docker_stop_target(self, cid=None, dry_run=False):
+        """Stop the container under the cursor, or one exact id.
 
-        With dry_run=True, change nothing. Return the message only.
+        The confirm path passes the exact id (see docker_restart_target,
+        audit A3). With dry_run=True, change nothing.
         """
-        target = self._docker_target()
+        target = self._docker_target(cid)
         if target is None:
+            if cid:
+                return 'Container changed or went away, nothing stopped'
             return 'No containers to stop'
         label = target.get('name') or target.get('id') or '?'
-        cid = target.get('id') or ''
+        if not cid:
+            cid = target.get('id') or ''
         if dry_run:
             return f'Stop container {label}?'
         try:
@@ -1625,6 +2112,12 @@ class SentinelMonitor:
 
         With dry_run=True, send no signal. Return the message only.
         Never kill PID 1 or this process. Tests use dry_run.
+
+        OverflowError joins the catch lists: a huge PID raises it before
+        any OSError and used to wedge the confirm modal (audit A11).
+        Before the SIGKILL, the target's /proc starttime is re-checked,
+        so a PID that exited and was recycled is not killed again under
+        the same number (audit A12).
         """
         try:
             pid = int(pid)
@@ -1636,31 +2129,28 @@ class SentinelMonitor:
             return 'Kill failed: that PID is Sentinel itself'
         if dry_run:
             return f'Kill PID {pid}?'
+        start = _proc_starttime(pid)
         try:
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
             return f'PID {pid} not found'
         except PermissionError:
             return f'Kill PID {pid} failed: permission denied'
-        except OSError as e:
+        except (OverflowError, OSError) as e:
             return f'Kill PID {pid} failed: {e}'
         deadline = time.time() + 3
         while time.time() < deadline:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
+            if not _proc_alive(pid, start):
                 self.wake_collector('processes')
                 return f'Killed PID {pid}'
-            except PermissionError:
-                break
             time.sleep(0.2)
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            self.wake_collector('processes')
-            return f'Killed PID {pid}'
-        except (PermissionError, OSError) as e:
-            return f'Kill PID {pid} failed: {e}'
+        if _proc_alive(pid, start):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except (PermissionError, OverflowError, OSError) as e:
+                return f'Kill PID {pid} failed: {e}'
         self.wake_collector('processes')
         return f'Killed PID {pid}'
 
@@ -2342,12 +2832,17 @@ class SentinelMonitor:
         return connections
 
     def _wireguard_dump(self, wg_path):
-        """Return raw 'wg show all dump' output (argv list, no shell). Try
-        sudo -n when plain wg fails."""
+        """Return raw 'wg show all dump' output (argv list, no shell).
+
+        The sudo -n retry runs only when allow_sudo_wg is true in the
+        config (audit A16): silently spending the invoking user's
+        passwordless sudo rights was never a consented default.
+        """
         commands = [[wg_path, 'show', 'all', 'dump']]
-        sudo_path = shutil.which('sudo')
-        if sudo_path:
-            commands.append([sudo_path, '-n', wg_path, 'show', 'all', 'dump'])
+        if self.config.get('allow_sudo_wg', False):
+            sudo_path = shutil.which('sudo')
+            if sudo_path:
+                commands.append([sudo_path, '-n', wg_path, 'show', 'all', 'dump'])
         permission_seen = False
         for cmd in commands:
             output = self.run_cmd(cmd, timeout=3, stderr=True)
@@ -2386,10 +2881,13 @@ class SentinelMonitor:
         # and the update check need it.
         import urllib.request
         import urllib.error
+        # The endpoints are constants owned by the project, not user
+        # input. One opener carries the header for both.
+        opener = urllib.request.build_opener()
+        opener.addheaders = [('User-Agent', 'curl/8.0')]
         for url in ('https://ifconfig.me', 'https://icanhazip.com'):
             try:
-                req = urllib.request.Request(url, headers={'User-Agent': 'curl/8.0'})
-                with urllib.request.urlopen(req, timeout=3) as resp:
+                with opener.open(url, timeout=3) as resp:
                     ip = resp.read(64).decode('ascii', 'replace').strip()
                 if re.match(r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$', ip):
                     self._public_ip_cache = ip
@@ -2585,12 +3083,16 @@ class SentinelMonitor:
             except (TypeError, ValueError):
                 per_container[name] = {'state': 'down', 'detail': 'bad expect status'}
                 continue
-            if not isinstance(url, str) or not url.startswith(('http://', 'https://')):
-                per_container[name] = {'state': 'down', 'detail': 'bad url (need http:// or https://)'}
-                continue
+            # Guard, pin, and fetch the one dynamic URL in this
+            # collector (audit A2): _guarded_open refuses non-http(s)
+            # schemes, unresolvable and link-local hosts (IPv6 aliases
+            # unwrapped), pins DNS to the validated answer, and re-runs
+            # the same checks on every redirect hop. LAN and localhost
+            # stay allowed - that is the use case.
             try:
-                req = urllib.request.Request(url, headers={'User-Agent': f'sentinel/{VERSION}'})
-                with urllib.request.urlopen(req, timeout=5) as resp:
+                req = urllib.request.Request(
+                    url, headers={'User-Agent': f'sentinel/{VERSION}'})
+                with _guarded_open(urllib.request, url, req, timeout=5) as resp:
                     status = resp.status
             except (OSError, ValueError, urllib.error.URLError) as e:
                 per_container[name] = {'state': 'down', 'detail': str(e)[:60] or 'unreachable'}
@@ -2842,12 +3344,16 @@ class SentinelMonitor:
     def _collect_update_check(self):
         """Collector (86400s, 604800s in light mode): ask GitHub for a new
         version with urllib (no call). Fetch at most once per interval."""
-        github_raw = "https://raw.githubusercontent.com/VidGuiCode/sentinel/main/sentinel-monitor.py"
         import urllib.request  # deferred; see _collect_public_ip
         import urllib.error
         try:
-            req = urllib.request.Request(github_raw, headers={'User-Agent': f'sentinel/{VERSION}'})
-            with urllib.request.urlopen(req, timeout=3) as resp:
+            # The target is a constant owned by the project, not user
+            # input. The opener keeps the literal in the call.
+            opener = urllib.request.build_opener()
+            opener.addheaders = [('User-Agent', f'sentinel/{VERSION}')]
+            with opener.open(
+                    'https://raw.githubusercontent.com/VidGuiCode/sentinel/main/sentinel-monitor.py',
+                    timeout=3) as resp:
                 head = resp.read(8192).decode('utf-8', 'replace')
         except (OSError, ValueError, urllib.error.URLError):
             self._update_available = False
@@ -3668,6 +4174,10 @@ class SentinelMonitor:
 
         self.last_update = current_time
 
+        # Webhook notifications (v0.6.6): diff the fresh cache against
+        # the last alert pass. One dict compare per refresh.
+        self._check_alert_edges()
+
         if _PROFILE_PATH:
             try:
                 _prof_collectors = {}
@@ -3680,16 +4190,23 @@ class SentinelMonitor:
                         'subprocesses': _c.subprocess_count,
                         'error': str(_err) if _err else None,
                     }
-                with open(_PROFILE_PATH, 'a') as _f:
-                    _f.write(json.dumps({
-                        'ts': current_time,
-                        'stages': _prof_stages,
-                        'collectors': _prof_collectors,
-                        'total_ms': round((time.monotonic() - _prof_t0) * 1000, 3),
-                        'run_cmd_count': _RUN_CMD_COUNT,
-                        'frames_drawn': self.frames_drawn,
-                        'frames_skipped': self.frames_skipped,
-                    }) + '\n')
+                _line = json.dumps({
+                    'ts': current_time,
+                    'stages': _prof_stages,
+                    'collectors': _prof_collectors,
+                    'total_ms': round((time.monotonic() - _prof_t0) * 1000, 3),
+                    'run_cmd_count': _RUN_CMD_COUNT,
+                    'frames_drawn': self.frames_drawn,
+                    'frames_skipped': self.frames_skipped,
+                }) + '\n'
+                # SENTINEL_PROFILE names an operator-owned debug path.
+                # O_APPEND keeps each line one atomic write, even with
+                # two profiling Sentinels on one host.
+                _fd = os.open(_PROFILE_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+                try:
+                    os.write(_fd, _line.encode('utf-8'))
+                finally:
+                    os.close(_fd)
             except (OSError, TypeError, ValueError) as e:
                 # Profile output is a debug channel. It must never stop
                 # the monitor. But it must not hide real bugs.
@@ -3767,6 +4284,90 @@ class SentinelMonitor:
                 alerts.append((alert_type, alert['message'], alert['severity']))
 
         return alerts
+
+    def _check_alert_edges(self):
+        """Diff the active alerts against the last pass. A new alert, a
+        resolved alert, and a still-firing alert past its cooldown each
+        enqueue one webhook job. Runs once per data refresh, so the
+        steady-state cost is one dict compare.
+
+        One state per alert name: two containers down at once merge
+        into one notification. The cooldown reminder catches the one
+        that came second."""
+        hooks = (self.notifications or {}).get('webhooks') or []
+        if not hooks or self._light_mode or getattr(self, '_no_notify', False):
+            return
+        now = time.time()
+        cooldown = (self.notifications or {}).get('cooldown', 300)
+        active = set()
+        for name, value, severity in self.check_alerts(self.cache):
+            active.add(name)
+            state = self._alert_state.get(name)
+            if state is None:
+                self._alert_state[name] = {'last_sent': now}
+                self._enqueue_notify('fired', name, value)
+            elif now - state['last_sent'] >= cooldown:
+                state['last_sent'] = now
+                self._enqueue_notify('still', name, value)
+        for name in [n for n in self._alert_state if n not in active]:
+            del self._alert_state[name]
+            self._enqueue_notify('resolved', name, '')
+
+    def _notify_text(self, kind, name, value):
+        """One plain line per alert event. The webhook body carries it
+        under title/message/content/text, so Discord, Slack, and
+        Gotify-style endpoints all find their field."""
+        hostname = getattr(self, 'hostname', '') or 'host'
+        if kind == 'fired':
+            line = f'{name} fired: {value}' if value else f'{name} fired'
+        elif kind == 'still':
+            line = f'{name} still firing: {value}' if value else f'{name} still firing'
+        else:
+            line = f'{name} resolved'
+        return f'[Sentinel {hostname}] {line}'
+
+    def _enqueue_notify(self, kind, name, value):
+        """Queue one alert event for the webhook worker."""
+        self._ensure_notify_worker()
+        self._notify_queue.put((kind, name, value))
+
+    def _ensure_notify_worker(self):
+        """Start the worker thread on the first job, never before."""
+        if self._notify_worker_started:
+            return
+        self._notify_worker_started = True
+        threading.Thread(target=self._notify_worker,
+                         name='sentinel-notify', daemon=True).start()
+
+    def _notify_worker(self):
+        """One background thread: POST alert events to the configured
+        webhooks. urllib loads here only, so a config with no webhooks
+        never pays its RSS (~2MB)."""
+        import urllib.request  # deferred; see _collect_public_ip
+        while not self._collector_stop.is_set():
+            try:
+                job = self._notify_queue.get(timeout=1.0)
+            except queue.Empty:
+                continue
+            kind, name, value = job
+            text = self._notify_text(kind, name, value)
+            payload = {'title': f'Sentinel {getattr(self, "hostname", "")}'.strip(),
+                       'message': text, 'content': text, 'text': text}
+            sent, detail = 0, 'all webhook deliveries failed'
+            for url in list((self.notifications or {}).get('webhooks') or []):
+                # _webhook_post runs the url guard itself (its refusal
+                # arrives as the error detail), pins DNS, re-checks
+                # redirect hops, and sends the JSON content type.
+                ok, err = _webhook_post(urllib.request, url, payload)
+                if ok:
+                    sent += 1
+                else:
+                    detail = err
+            if sent:
+                self._set_feature_status('notify', 'ok')
+            else:
+                self._set_feature_status('notify', 'error',
+                                         f'delivery failed: {detail}'[:90])
 
     def setup_colors(self):
         """Set color pairs from the theme."""
@@ -3926,10 +4527,11 @@ class SentinelMonitor:
         if key in (ord('y'), ord('Y')):
             kind = (self._confirm or {}).get('kind')
             label = (self._confirm or {}).get('label', '?')
+            cid = (self._confirm or {}).get('cid')
             if kind == 'restart':
-                self._set_action_msg(self.docker_restart_target())
+                self._set_action_msg(self.docker_restart_target(cid=cid))
             elif kind == 'stop':
-                self._set_action_msg(self.docker_stop_target())
+                self._set_action_msg(self.docker_stop_target(cid=cid))
             elif kind == 'kill':
                 self._set_action_msg(
                     self.kill_pid((self._confirm or {}).get('pid')))
@@ -4027,14 +4629,14 @@ class SentinelMonitor:
                 self._set_action_msg('No containers to restart')
             else:
                 label = target.get('name') or target.get('id') or '?'
-                self._confirm_open('restart', label)
+                self._confirm_open('restart', label, cid=target.get('id') or '')
         elif key == ord('s') or key == ord('S'):
             target = self._docker_target()
             if target is None:
                 self._set_action_msg('No containers to stop')
             else:
                 label = target.get('name') or target.get('id') or '?'
-                self._confirm_open('stop', label)
+                self._confirm_open('stop', label, cid=target.get('id') or '')
         elif key == ord('k') or key == ord('K'):
             self._prompt_open('pid')
         elif key == ord('u') or key == ord('U'):
@@ -4856,8 +5458,7 @@ class SentinelMonitor:
             except curses.error:
                 pass
             except Exception as e:
-                with open('/tmp/sentinel.log', 'a') as f:
-                    f.write(f"{datetime.now()}: {e}\n")
+                _crash_log(e)
 
 
 def dump_snapshot(config):
@@ -4869,11 +5470,18 @@ def dump_snapshot(config):
     the local panel can never define a metric two ways.
 
     The snapshot uses only fast sync reads (/proc, /sys, statvfs, and
-    the unix-socket Docker API). It starts no collector, makes no
-    network call, and starts no thread. So it stays cheap enough to
+    the unix-socket Docker API). It starts no collector thread and
+    dials no third-party endpoint (public IP, update check stay off).
+    The configured health checks run once, synchronously: the fleet
+    table's per-host health marks need them, and they target this
+    host's own configured URLs and ports. So it stays cheap enough to
     run each fleet refresh.
     """
-    monitor = SentinelMonitor(config=config, service_mode=True)
+    monitor = SentinelMonitor(config=config, service_mode=True,
+                              start_collectors=False)
+    # A fleet probe never sends notifications. Service mode (also
+    # service_mode=True) keeps them: only the dump path opts out.
+    monitor._no_notify = True
     try:
         # Only the smallest sync readers run here (cpu, mem, uptime).
         # The rest (disk statvfs, network sysfs, collectors) is optional
@@ -4929,6 +5537,13 @@ def dump_snapshot(config):
             days, hours, mins = 0, 0, 0
         try:
             data = monitor.update_data()
+            # No collector thread ran (start_collectors=False), so the
+            # health snapshot is the empty fallback. Run one sync pass
+            # so the fleet table keeps its per-host marks (review bug
+            # 3: the A21 fix used to drop them entirely). An
+            # unconfigured host skips the work entirely.
+            if monitor.health_checks or monitor.listeners:
+                data['health'] = monitor._collect_health()
             alerts = [{'name': name, 'value': value, 'severity': severity}
                       for name, value, severity in monitor.check_alerts(data)]
             health = data.get('health', {}) or {}
@@ -4954,6 +5569,10 @@ def dump_snapshot(config):
             'health_healthy': health.get('healthy', 0),
             'health_down': health.get('down', 0),
             'health_listeners': health.get('listeners', {}),
+            # Per-panel cadence (v0.6.5): effective seconds per
+            # collector, so a host reports how fresh its own panels are.
+            'intervals': {name: c.interval
+                          for name, c in monitor.collectors.items()},
         }
         print(json.dumps(snapshot))
     finally:
@@ -4975,6 +5594,45 @@ def dump_snapshot(config):
 # ---------------------------------------------------------------------------
 
 FLEET_PROBE_TIMEOUT = 15
+
+
+def _valid_ssh_target(text):
+    """True when a hosts-file field is safe as an ssh destination token.
+
+    ssh parses any argument starting with '-' as an option before it
+    treats it as a hostname, so a hostile "-oProxyCommand=..." host
+    value would execute a local command at connect time (audit A1).
+    Require an alphanumeric first character, no whitespace, no '@'.
+    A fully bracketed IPv6 literal ([2001:db8::1]) is unwrapped for
+    the check (review bug 5: it is a valid ssh destination).
+    """
+    inner = text
+    if inner.startswith('[') and inner.endswith(']') and len(inner) > 2:
+        inner = inner[1:-1]        # a fully bracketed IPv6 literal
+    return (bool(inner) and len(inner) <= 253
+            and re.match(r'^[A-Za-z0-9]', inner) is not None
+            and not re.search(r'[\s@\[\]]', inner))
+
+
+def fleet_probe_argv(node, sentinel_path):
+    """Build the ssh argv for one --dump probe (never a shell).
+
+    '--' ends ssh option parsing, so even a value that slipped past
+    load_hosts_file cannot inject ssh options such as ProxyCommand
+    (audit A1). The remote path is one shlex-quoted token: ssh joins
+    the command arguments with spaces and hands them to the remote
+    shell, so a bare path with ';' or spaces would run as shell code
+    (audit A9).
+    """
+    target = node['host']
+    if node['user']:
+        target = f"{node['user']}@{target}"
+    argv = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+            '-p', str(node['port'])]
+    if node['key']:
+        argv += ['-i', os.path.expanduser(node['key'])]
+    argv += ['--', target, 'python3', shlex.quote(sentinel_path), '--dump']
+    return argv
 
 
 def load_hosts_file(path):
@@ -5006,6 +5664,13 @@ def load_hosts_file(path):
         target = entry.get('host') or entry.get('name')
         if not target:
             continue
+        user = str(entry.get('user') or '')
+        # A host or user that could read as an ssh option is a bad
+        # entry: skip it like any other malformed line (audit A1).
+        if not _valid_ssh_target(str(target)):
+            continue
+        if user and not _valid_ssh_target(user):
+            continue
         try:
             port = int(entry.get('port', 22))
         except (TypeError, ValueError):
@@ -5013,7 +5678,7 @@ def load_hosts_file(path):
         nodes.append({
             'name': str(entry.get('name') or target),
             'host': str(target),
-            'user': str(entry.get('user') or ''),
+            'user': user,
             'port': port,
             'key': str(entry.get('key') or ''),
             'index': i,
@@ -5023,6 +5688,21 @@ def load_hosts_file(path):
     return nodes, None
 
 
+def fleet_shell_cmd(sentinel_path):
+    """Build the remote command the fleet Enter key runs.
+
+    Every interpolation is one shlex-quoted shell token, including the
+    not-found message: the echo line used to hold the raw path inside
+    single quotes, so an apostrophe in the path closed the string and
+    ran shell code on the remote host (audit A9).
+    """
+    q = shlex.quote
+    return (f"if [ -f {q(sentinel_path)} ]; then "
+            f"python3 {q(sentinel_path)}; else "
+            f"echo {q(f'sentinel not found at {sentinel_path}, dropping to shell')}; "
+            "exec $SHELL -l; fi")
+
+
 def fleet_probe_host(node, sentinel_path, timeout=FLEET_PROBE_TIMEOUT):
     """Ask one node for its --dump snapshot through SSH. Return the map.
 
@@ -5030,14 +5710,7 @@ def fleet_probe_host(node, sentinel_path, timeout=FLEET_PROBE_TIMEOUT):
     bad JSON) as {'ok': False, 'error': ...}. Then the table can show
     why a host is dark. It does not hide the host.
     """
-    target = node['host']
-    if node['user']:
-        target = f"{node['user']}@{target}"
-    argv = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
-            '-p', str(node['port'])]
-    if node['key']:
-        argv += ['-i', os.path.expanduser(node['key'])]
-    argv += [target, 'python3', sentinel_path, '--dump']
+    argv = fleet_probe_argv(node, sentinel_path)
     try:
         proc = subprocess.run(
             argv, shell=False, stdout=subprocess.PIPE,
@@ -5145,8 +5818,7 @@ class FleetMonitor:
             except curses.error:
                 pass
             except Exception as e:
-                with open('/tmp/sentinel.log', 'a') as f:
-                    f.write(f"{datetime.now()}: fleet: {e}\n")
+                _crash_log(e, where='fleet: ')
 
     def _ssh_into_selected(self, stdscr):
         """Stop curses. Open SSH with the local terminal. Then resume. The
@@ -5158,15 +5830,13 @@ class FleetMonitor:
         target = node['host']
         if node['user']:
             target = f"{node['user']}@{target}"
-        remote_cmd = (
-            f"if [ -f {shlex.quote(self.sentinel_path)} ]; then "
-            f"python3 {shlex.quote(self.sentinel_path)}; else "
-            f"echo 'sentinel not found at {self.sentinel_path}, "
-            "dropping to shell'; exec $SHELL -l; fi")
+        remote_cmd = fleet_shell_cmd(self.sentinel_path)
         argv = ['ssh', '-p', str(node['port'])]
         if node['key']:
             argv += ['-i', os.path.expanduser(node['key'])]
-        argv += ['-t', target, remote_cmd]
+        # '--' ends option parsing (audit A1): the target can never
+        # read as an ssh option even from a hostile hosts file.
+        argv += ['-t', '--', target, remote_cmd]
         curses.endwin()
         try:
             subprocess.run(argv)
@@ -5340,8 +6010,16 @@ def run_service_mode(config):
             print(log_line)
             
             try:
-                with open(log_file, 'a') as f:
-                    f.write(log_line + "\n")
+                # Explicit 0640 (audit A17): metric lines and auth-log
+                # derived alert text are not world-readable; the
+                # service unit's UMask=0027 keeps the same shape for
+                # files created elsewhere.
+                fd = os.open(log_file,
+                             os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
+                try:
+                    os.write(fd, (log_line + "\n").encode('utf-8'))
+                finally:
+                    os.close(fd)
             except PermissionError:
                 pass  # No write to the log file. Use stdout only
             
@@ -5368,6 +6046,7 @@ Examples:
   sentinel --init-config      # Create the default configuration file
   sentinel --dump             # Print one JSON status line (fleet probe)
   sentinel --host hosts.json  # Show the fleet view of many hosts through SSH
+  sentinel --test-notify      # Send one test message to the webhooks and exit
 
 Fleet hosts file (--host): {"nodes": [{"name": "pi4", "host": "192.168.1.10",
   "user": "pi", "port": 22, "key": "~/.ssh/id_rsa"}]}. Each node needs this
@@ -5401,6 +6080,9 @@ Configuration file paths (first match wins):
     parser.add_argument('--host', type=str, metavar='HOSTS_FILE',
                         help='Show the fleet view of many hosts through SSH '
                              '(JSON file with {"nodes": [{"name", "host", "user", "port", "key"}]})')
+    parser.add_argument('--test-notify', action='store_true',
+                        help='Send one test message to the configured '
+                             'notification webhooks and exit')
     parser.add_argument('--sentinel-path', type=str,
                         default='sentinel-monitor.py',
                         help='Remote path of sentinel-monitor.py on fleet '
@@ -5411,6 +6093,19 @@ Configuration file paths (first match wins):
     # Handle --init-config
     if args.init_config:
         config_path = save_default_config()
+        if config_path is None:
+            existing = Path.home() / '.config' / 'sentinel' / 'config.json'
+            print(f"Configuration file already exists, left untouched: {existing}")
+            print("Edit it instead, or remove it first to regenerate defaults.")
+            try:
+                mode = existing.stat().st_mode & 0o777
+                if mode & 0o077:
+                    print(f"Note: the file is group/world-readable "
+                          f"(mode {oct(mode)}). Webhook URLs in it are "
+                          "secrets: chmod 600 is recommended.")
+            except OSError:
+                pass
+            return
         print(f"Created default configuration file at: {config_path}")
         print("\nYou can change:")
         print("  - theme: default, nord, dracula, gruvbox, monokai")
@@ -5450,6 +6145,32 @@ Configuration file paths (first match wins):
         config['light_mode'] = True
         config['_cli_keys'].append('light_mode')
 
+    # Send one test webhook message and exit. The branch sits before
+    # the panel paths, so it works on a host with no curses at all.
+    if args.test_notify:
+        hooks_cfg = config.get('notifications') or {}
+        if not valid_notifications(hooks_cfg):
+            print('Bad notifications config: need a webhooks list of '
+                  'http(s) URLs (up to 10) and cooldown 60-86400.')
+            return 1
+        hooks = hooks_cfg.get('webhooks') or []
+        if not hooks:
+            print('No webhooks configured. Set notifications.webhooks in config.json.')
+            return 1
+        import urllib.request  # deferred; see _collect_public_ip
+        hostname = socket.gethostname()
+        text = 'Sentinel test notification: the webhook path works.'
+        payload = {'title': f'Sentinel test ({hostname})',
+                   'message': text, 'content': text, 'text': text}
+        failed = 0
+        for url in hooks:
+            # _webhook_post runs the url guard itself, pins DNS,
+            # re-checks redirect hops, and sends the JSON content type.
+            ok, detail = _webhook_post(urllib.request, url, payload)
+            print(('OK  ' if ok else 'FAIL') + f' {url}' + ('' if ok else f' -> {detail}'))
+            failed += 0 if ok else 1
+        return 1 if failed else 0
+
     # Pick the run mode (--dump and --host first: fleet calls must work
     # even where curses is missing or /proc is absent, as on probe targets)
     if args.dump:
@@ -5475,4 +6196,4 @@ Configuration file paths (first match wins):
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
