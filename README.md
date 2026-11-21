@@ -393,11 +393,11 @@ acts in WSL2.
 `bench/` measures CPU, RSS, wakeups, and throttle facts in simulated
 host profiles (Pi 3, Pi 4). `bench/capture_frame.py` catches true
 screen frames from a pty, so tests assert on what users see. ARM smoke
-tests pass 16 of 16 under QEMU. The `tests/` directory holds six
-suites - reload, actions, intervals, notify, fleet guard, and a
-loopback-only webhook wire test - with about 230 checks in total. No
-check starts a collector, a child process, or a non-loopback
-connection.
+tests pass 16 of 16 under QEMU. The `tests/` directory holds eight
+suites - reload, actions, intervals, notify, fleet guard, health, dump,
+and a loopback-only webhook wire test - with more than 240 checks in
+total. No check starts a collector, a child process, or a
+non-loopback connection.
 
 Worst CPU burst on a Pi 3 profile: **12.9% in v0.5.1, 1.3% in v0.6.0.**
 Full facts in [PERFORMANCE.md](PERFORMANCE.md).

@@ -3,9 +3,12 @@
 ## v0.6.7 - security hardening and CI
 
 Fixes from the v0.6.6 security audit (see SECURITY_AUDIT.md). First
-release with the CI pipeline: `.github/workflows/ci.yml` runs all six
-stub suites, the loopback webhook wire suite, and the health/dump
-context suites on Ubuntu (Python 3.8-3.13) and Windows (3.13).
+release with the CI pipeline: `.github/workflows/ci.yml` runs every
+tracked suite - six stub suites, the loopback webhook wire suite, and
+the health and dump suites - on Ubuntu (Python 3.8-3.13) and Windows
+(3.13). The health and dump suites used to live in an untracked
+`context/` directory, so a clean checkout had nothing for CI to run;
+they now ship in `tests/`.
 
 - Fleet mode: `--` ends ssh option parsing before the destination, and
   `load_hosts_file` refuses host or user values that could read as ssh

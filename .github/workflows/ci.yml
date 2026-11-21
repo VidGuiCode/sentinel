@@ -43,10 +43,10 @@ jobs:
           python tests/test-fleet-guard.py
       - name: Wire suite (loopback-only live webhook checks)
         run: python tests/test-webhook-wire.py
-      - name: Context suites (health, dump)
+      - name: Health and dump suites
         run: |
-          python context/test-health.py
-          python context/test-dump.py
+          python tests/test-health.py
+          python tests/test-dump.py
 
   smoke:
     name: smoke (linux)
