@@ -19,17 +19,21 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        python: ['3.8', '3.9', '3.10', '3.11', '3.12', '3.13']
+        python: ['3.10', '3.11', '3.12', '3.13']
         include:
-          # The two platforms the security audit verified on:
-          # Linux with the oldest and newest supported CPythons,
-          # plus one Windows run (the wire test binds loopback only,
+          # Oldest CPythons: ubuntu-latest is now 26.04 and ships no
+          # 3.8/3.9 builds, so those two stay on the 22.04 image.
+          - os: ubuntu-22.04
+            python: '3.8'
+          - os: ubuntu-22.04
+            python: '3.9'
+          # Plus one Windows run (the wire test binds loopback only,
           # so it is safe on shared runners).
           - os: windows-latest
             python: '3.13'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
       - name: Byte-compile the monitor
@@ -53,8 +57,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - name: Version prints
